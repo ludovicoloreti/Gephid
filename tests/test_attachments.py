@@ -1,5 +1,5 @@
 """Smoke test dei formati documentali sulle librerie realmente installate."""
-import io
+import io, os
 from email.message import EmailMessage
 
 import docx
@@ -62,3 +62,21 @@ def test_pdf_export_is_readable_and_can_be_attached():
 def test_text_attachments_preserve_unicode(filename):
     result = D.ingest_file(filename, "Città, quantità: 42\nZAFFIRO-7731".encode())
     assert result["kind"] == "doc" and D.INGEST[result["id"]]["text"] == "Città, quantità: 42\nZAFFIRO-7731"
+
+
+def test_binario_scartato_e_errori_in_italiano():
+    import os, binascii
+    from extract import looks_binary, friendly_error, check_image
+    assert looks_binary(os.urandom(5000)) and not looks_binary("città è ü 文件 testo\n".encode() * 50)
+    with pytest.raises(ValueError, match="binario"):
+        D._extract_text("x.bin", os.urandom(5000))
+    with pytest.raises(ValueError, match="danneggiata"):
+        check_image(b"\x89PNG\r\n\x1a\n" + b"rotta" * 100)
+    assert "base64" not in friendly_error(binascii.Error("Invalid base64"))
+    assert "password" in friendly_error(type("FileNotDecryptedError", (Exception,), {})("File has not been decrypted"))
+
+
+def test_errore_pubblico_senza_percorsi():
+    e = RuntimeError("Failed to load image from " + os.path.join(D.UPLOAD_DIR, "a.png") + ": Truncated")
+    assert D.UPLOAD_DIR not in D._public_error(e) and "PNG" in D._public_error(e)
+    assert os.path.expanduser("~") not in D._public_error(RuntimeError(os.path.expanduser("~/x/y")))

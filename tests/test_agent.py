@@ -154,7 +154,8 @@ def test_server_figlio_su_tutte_le_interfacce_viene_fermato():
 
 
 def test_timeout_uccide_anche_i_figli():
-    code = "import os, time\nif os.fork() == 0:\n    time.sleep(120)\nelse:\n    time.sleep(120)\n"
+    # il fork ora è vietato dalla sandbox: si tenta comunque, poi si dorme oltre il timeout
+    code = "import os, time\ntry:\n    os.fork()\nexcept Exception:\n    pass\ntime.sleep(120)\n"
     r = A.run_code("python", code, timeout=2)
     assert r["timeout"]
     import subprocess, time; time.sleep(0.5)
@@ -200,3 +201,18 @@ def test_sandbox_non_legge_la_home_fuori_dalle_cartelle_consentite(tmp_path):
         for f in (fuori, dentro):
             if os.path.exists(f): os.remove(f)
         os.rmdir(dentro_dir)
+
+
+def test_sandbox_niente_fork():
+    """Un fork bomb saturava i processi dell'utente per 37 minuti: ora il fork è vietato (un solo tentativo qui)."""
+    r = A.run_code("python", "import os\ntry:\n    pid = os.fork()\n    if pid == 0: os._exit(0)\n    print('FORK-RIUSCITO')\nexcept Exception as e:\n    print('bloccato', e)", timeout=20)
+    assert "FORK-RIUSCITO" not in r["output"] and "bloccato" in r["output"]
+    r = A.run_code("python", "import threading\nt = threading.Thread(target=lambda: print('THREAD-OK')); t.start(); t.join()", timeout=20)
+    assert "THREAD-OK" in r["output"]
+
+
+def test_sandbox_tetto_memoria(monkeypatch):
+    monkeypatch.setattr(A, "RUN_MEM_MAX", 1 << 30)  # 1 GiB; il programma prova a scriverne fino a 3
+    code = "import time\nb = []\nfor i in range(12):\n    b.append(b'x' * (256 << 20)); print(len(b), flush=True); time.sleep(0.3)\nprint('FINITO')"
+    r = A.run_code("python", code, timeout=60)
+    assert r.get("memory") and "FINITO" not in r["output"] and "GiB di memoria" in r["output"]

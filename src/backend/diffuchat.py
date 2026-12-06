@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # moduli accanto
 from channels import ChannelSplitter, strip_markers, clean_draft
 from textutil import _EMOJI, _KEEP_SYMBOLS, _strip_emoji, _DEGEN_RUN, _degenerate, _chunk_by_chars, _truncate_head_tail
 from extract import (UPLOAD_DIR, IMG_EXT, MAX_DECOMPRESSED, MAX_PDF_PAGES, MAX_PDF_RENDER_PAGES, _html_to_text,
-                     _check_zip_bomb, _extract_text, _render_pdf_to_images, _html_to_pdf)
+                     _check_zip_bomb, _extract_text, _render_pdf_to_images, _html_to_pdf, check_image, friendly_error)
 from hub import (list_local_models, _DL, _DL_LOCK, _online, _hf_cache_dir, local_revision, _sibling_oid,
                  _missing_files, model_update_info, model_cached, download_model_stream)
 def _draft(d):
@@ -155,11 +155,21 @@ def _model_worker():
             try:
                 job.fn(job)
             except Exception as e:
-                job.q.put(("error", str(e)[:300]))
+                print("job:", type(e).__name__, str(e)[:300], flush=True)
+                job.q.put(("error", _public_error(e)))
             finally:
                 job.q.put(("end",))
     finally:
         _WORKER_ALIVE.clear()  # worker uscito (es. fault non gestibile): i job futuri falliscono subito invece di appendersi
+def _public_error(e):
+    """Errore mostrabile all'utente: niente percorsi interni (cartella degli allegati, home)."""
+    msg = str(e)[:300]
+    for p in (UPLOAD_DIR, os.path.realpath(UPLOAD_DIR), os.path.expanduser("~")):
+        msg = msg.replace(p, "…")
+    if "Failed to load image" in msg:
+        return "Non riesco ad aprire un'immagine allegata: riallegala come PNG o JPG."
+    return msg
+
 def stream_job(job, emit):
     """Esegue un Job sul worker e riversa i suoi eventi sul socket via emit() (thread HTTP)."""
     if not _WORKER_ALIVE.is_set():  # worker non attivo: fallisci subito invece di appendere il client per sempre
@@ -605,6 +615,10 @@ def doc_ctx(images=False):
 # a 2,5 s (dal terzo turno). Tetto esplicito 8 GiB; misurati ~2,5 GiB a 40k e ~6 a 128k.
 APC = None
 APC_MAX_GB = 8
+# Limite misurato il 6/12/2026: la cache tiene in pratica UNA conversazione lunga. Ogni richiesta
+# salva più checkpoint dello stesso prompt; con 8 voci e 12 GiB un documento da 64k li occupava
+# tutti (12,6 GiB) e il secondo lo espelleva. Alternare due chat con documenti grandi rilegge il
+# documento (~22 s a 64k); le domande successive nella stessa chat restano a ~1 s.
 def _make_apc():
     try:
         from mlx_vlm.apc import APCManager
@@ -903,6 +917,7 @@ def ingest_file(name, data, cancel=None):
     ext = os.path.splitext(name)[1].lower()
     _evict_ingest()
     if ext in IMG_EXT:
+        check_image(data)
         os.makedirs(UPLOAD_DIR, exist_ok=True)
         path = os.path.join(UPLOAD_DIR, fid + ext)
         with open(path, "wb") as f: f.write(data)
@@ -950,7 +965,8 @@ def map_reduce_summarize(text, budget_tok, on_status, cancel=None, depth=0):
         return map_reduce_summarize(combined, budget_tok, on_status, cancel, depth + 1)
     return combined
 
-def build_doc_context(doc_ids, on_status, cancel=None, budget=None):
+RELEVANT_TOK = 12000  # token di passaggi originali pertinenti alla domanda quando i documenti vanno compressi
+def build_doc_context(doc_ids, on_status, cancel=None, budget=None, query=None):
     """Assembla il testo dei documenti allegati entro `budget` token (default doc_ctx():
     112k col solo testo, DOC_CTX con immagini). Oltre, map-reduce con cache."""
     budget = budget or doc_ctx()
@@ -961,7 +977,11 @@ def build_doc_context(doc_ids, on_status, cancel=None, budget=None):
     combined = "\n\n".join(f"===== DOCUMENTO: {n} =====\n{t}" for _, n, t in docs)
     if count_tokens(combined) <= budget:
         return combined
-    per = max(2000, budget // len(docs))
+    # Compressione: il riassunto perde i dettagli (un dato preciso a metà documento spariva:
+    # verificato il 6/12/2026 con due documenti da 64k). Si tiene una parte del budget per i
+    # passaggi ORIGINALI più pertinenti alla domanda, trovati con BM25 (agent.search_docs).
+    rel = min(RELEVANT_TOK, budget // 4) if query else 0
+    per = max(2000, (budget - rel) // len(docs))
     parts = []
     for i, n, t in docs:
         key = (i, per)
@@ -970,6 +990,19 @@ def build_doc_context(doc_ids, on_status, cancel=None, budget=None):
             while len(SUMMARY_CACHE) > 32:  # cap: non crescere per sempre (i doc evictati non tornano)
                 SUMMARY_CACHE.pop(next(iter(SUMMARY_CACHE)), None)
         parts.append(f"===== DOCUMENTO: {n} (compresso) =====\n" + SUMMARY_CACHE[key])
+    if rel:
+        hits = agent.search_docs([{"name": n, "text": t} for _, n, t in docs], query, k=48)
+        # a turno fra i documenti: con due documenti simili il primo si prendeva tutti i posti
+        per_doc = {}
+        for h in hits: per_doc.setdefault(h["doc"], []).append(h)
+        hits = [h for grp in __import__("itertools").zip_longest(*per_doc.values()) for h in grp if h]
+        sel, used = [], 0
+        for h in hits:
+            c = count_tokens(h["text"])
+            if used + c > rel: continue
+            sel.append(f"[{h['doc']}]\n{h['text']}"); used += c
+        if sel:
+            parts.append("===== PASSAGGI ORIGINALI PIÙ PERTINENTI ALLA DOMANDA =====\n" + "\n\n---\n\n".join(sel))
     return "\n\n".join(parts)
 
 # ---- Gestione contesto: finestra scorrevole + riassunto cumulativo ----
@@ -1242,7 +1275,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 # attach = TUTTI gli allegati della chat (il frontend li rimanda a ogni turno): un documento
                 # allegato al turno 1 deve valere anche al turno 5. Prima valeva solo nel turno in cui era
                 # allegato, e alla domanda successiva il modello inventava (test: "ZAFFIRO-7731" -> "Alpha-7").
-                attach = [str(i) for i in (req.get("attach") or [])][:32]
+                att = req.get("attach") or []
+                if not isinstance(att, list):  # una stringa veniva spezzata in lettere -> "allegati spariti"
+                    emit({"error": "Richiesta non valida: gli allegati vanno passati come lista."}); return
+                attach = [str(i) for i in att][:32]
                 with INGEST_LOCK:
                     missing = [i for i in attach if i not in INGEST]
                     img_paths = [p for i in attach if i in INGEST and INGEST[i]["kind"] == "image"
@@ -1256,7 +1292,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 def work(job):  # gira sul thread-worker del modello
                     status = lambda s: job.q.put(("status", s))
                     cap_seq = seq_cap(bool(img_paths))
-                    doc_text = build_doc_context(doc_ids, status, job.cancel, doc_ctx(bool(img_paths))) if doc_ids else ""
+                    last_q = next((m.get("content") for m in reversed(raw_msgs) if isinstance(m, dict)
+                                   and m.get("role") == "user" and isinstance(m.get("content"), str)), "")
+                    doc_text = build_doc_context(doc_ids, status, job.cancel, doc_ctx(bool(img_paths)), last_q) if doc_ids else ""
                     sysm = system_message(doc_text)
                     systok = _ntok([sysm]) if sysm else 0
                     # la storia ha il budget che resta dopo istruzioni+documenti (e un margine per la risposta)
@@ -1360,7 +1398,9 @@ class H(http.server.BaseHTTPRequestHandler):
                     data = base64.b64decode(req.get("content") or "")
                 self._send(200, json.dumps(ingest_file(fname, data, cancel)))
             except Exception as e:
-                self._send(200, json.dumps({"error": str(e)[:200]}))
+                if not isinstance(e, (ValueError, RuntimeError)) or type(e).__module__ != "builtins":
+                    print("ingest:", type(e).__name__, str(e)[:200], flush=True)  # dettaglio tecnico solo nel log
+                self._send(200, json.dumps({"error": friendly_error(e)}))
             finally:
                 if tok:
                     with INGEST_LOCK: INGEST_CANCELS.pop(tok, None)

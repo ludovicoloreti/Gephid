@@ -7,6 +7,38 @@ IMG_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".tiff"}
 MAX_DECOMPRESSED = 300 * 1024 * 1024  # 300MB: difesa contro "zip bomb" in docx/xlsx
 MAX_PDF_PAGES = 5000
 
+def looks_binary(data, sample=8192):
+    """True se il campione ha byte NUL o troppi caratteri di controllo/non decodificabili."""
+    chunk = data[:sample]
+    if not chunk: return False
+    if b"\x00" in chunk: return True
+    txt = chunk.decode("utf-8", "replace")
+    bad = sum(1 for c in txt if c == "\ufffd" or (ord(c) < 32 and c not in "\n\r\t\f\v"))
+    return bad / max(1, len(txt)) > 0.10
+
+def check_image(data):
+    """Verifica che un'immagine si apra davvero, così l'errore arriva all'allegato e non a metà chat."""
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im.verify()
+    except Exception:
+        raise ValueError("Immagine danneggiata o in un formato non supportato: salvala come PNG o JPG e riallegala.")
+
+def friendly_error(e):
+    """Messaggio in italiano per gli errori di lettura degli allegati (mai tracce o percorsi interni)."""
+    import binascii
+    name = type(e).__name__
+    if isinstance(e, binascii.Error):
+        return "Il contenuto del file non è valido."
+    if name == "FileNotDecryptedError" or "decrypt" in str(e).lower() or "password" in str(e).lower():
+        return "PDF protetto da password: aprilo, salvalo senza password e riallegalo."
+    if type(e).__module__.startswith(("pypdf", "pymupdf", "fitz")):
+        return "PDF danneggiato o non leggibile."
+    if isinstance(e, (ValueError, RuntimeError)) and not type(e).__module__.startswith(("PIL", "zipfile", "openpyxl", "docx")):
+        return str(e)[:200]
+    return "Non riesco a leggere questo file (" + name + ")."
+
 def _html_to_text(s):
     import re, html as _h
     s = re.sub(r"(?is)<(script|style|head).*?</\1>", " ", s)
@@ -83,7 +115,11 @@ def _extract_text(name, data):
         else:  # niente body strutturato: ripiega sul testo grezzo ripulito
             out.append(_html_to_text(data.decode("utf-8", "ignore")))
         return "\n".join(out).strip()
-    return data.decode("utf-8", "ignore")  # txt/md/csv/codice/json/...
+    # txt/md/csv/codice/json/...: prima si scartano i binari. Un file casuale veniva accettato come
+    # "testo" e il modello passava ~45 s a leggere spazzatura (verificato il 6/12/2026).
+    if looks_binary(data):
+        raise ValueError("Il file non contiene testo leggibile (sembra un file binario).")
+    return data.decode("utf-8", "ignore")
 
 MAX_PDF_RENDER_PAGES = 8  # PDF scansionato: quante pagine rendere in immagini per la vision
 

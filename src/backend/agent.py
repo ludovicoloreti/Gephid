@@ -161,15 +161,21 @@ def _chunks(text, size=900, overlap=150):
     return out
 
 
+def _stem(w):
+    """Radice grezza per l'italiano: 'parola'/'parole' -> 'parol', 'documento'/'documenti' -> 'document'.
+    Senza, la domanda al plurale non trovava il passaggio al singolare (verificato il 6/12/2026)."""
+    w = w.lower()
+    return w[:-1] if len(w) > 4 and w[-1] in "aeioàèéìòù" else w
+
 def search_docs(docs, query, k=4):
     """BM25 sui pezzi dei documenti allegati alla chat. docs: [{"name","text"}] -> [{"doc","text","score"}]."""
-    q = [w.lower() for w in _WORD.findall(query or "")]
+    q = [_stem(w) for w in _WORD.findall(query or "")]
     if not q:
         return []
     pieces = [(d["name"], c) for d in docs for c in _chunks(d.get("text") or "")]
     if not pieces:
         return []
-    toks = [[w.lower() for w in _WORD.findall(c)] for _, c in pieces]
+    toks = [[_stem(w) for w in _WORD.findall(c)] for _, c in pieces]
     N = len(pieces); avg = sum(map(len, toks)) / N or 1
     df = {w: sum(1 for t in toks if w in t) for w in set(q)}
     res = []
@@ -401,6 +407,9 @@ def _profile(workdir, exec_root, readable=()):
       leggibili: servono a risolvere i percorsi dell'interprete.
     - si può eseguire SOLO l'interprete (la sua installazione, exec_root): niente rm, sh, osascript,
       curl... nemmeno tramite subprocess/os.system; e niente segnali ad altri processi.
+    - niente fork (6/12/2026): un fork bomb nel codice approvato saturava i processi dell'utente per
+      37 minuti (l'uccisione del gruppo allo scadere non ferma una catena di fork già partita). I
+      thread restano permessi; multiprocessing no, come già subprocess.
     NB: il bind su 0.0.0.0 NON è bloccabile da qui: lo intercetta il controllo con lsof."""
     q = lambda p: os.path.realpath(os.path.expanduser(p)).replace('"', "")
     no_read = " ".join(f'(subpath "{q(p)}")' for p in _NO_READ)
@@ -408,6 +417,7 @@ def _profile(workdir, exec_root, readable=()):
     return f"""(version 1)
 (allow default)
 (deny network-outbound)
+(deny process-fork)
 (deny process-exec)
 (allow process-exec {" ".join(f'(subpath "{q(r)}")' for r in exec_root.split(chr(10)))})
 (deny signal)
@@ -467,8 +477,13 @@ def run_code(lang, code, timeout=RUN_TIMEOUT, background=False, readable=()):
     if not background:
         p = subprocess.Popen(full, cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, start_new_session=True)
+        flag = {}
+        _mem_guard(p, flag)
         try:
             out, _ = p.communicate(timeout=timeout)
+            if flag.get("mem"):
+                return {"output": ((out or "")[-4000:] + f"\n[fermato: oltre {RUN_MEM_MAX >> 30} GiB di memoria]").strip(),
+                        "exit": -9, "timeout": False, "memory": True}
             return {"output": (out or "").strip()[-8000:] or "(nessun output)", "exit": p.returncode, "timeout": False}
         except subprocess.TimeoutExpired:
             _killpg(p)
@@ -480,6 +495,7 @@ def run_code(lang, code, timeout=RUN_TIMEOUT, background=False, readable=()):
     log = os.path.join(work, ".out.log")
     lf = open(log, "w")
     p = subprocess.Popen(full, cwd=work, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    _mem_guard(p, {})
     pid = uuid.uuid4().hex[:8]
     with _PROCS_LOCK:
         PROCS[pid] = {"proc": p, "cmd": lang, "dir": work, "started": time.time(), "log": log, "lf": lf}
@@ -501,6 +517,32 @@ def proc_output(pid, tail=4000):
     except OSError:
         return ""
 
+
+RUN_MEM_MAX = 4 << 30  # impronta massima del codice in sandbox (pagine compresse incluse)
+
+def _footprint(pid):
+    """phys_footprint del processo (byte) via libproc, senza lanciare programmi; None se non leggibile."""
+    try:
+        import ctypes
+        lib = _footprint.lib = getattr(_footprint, "lib", None) or ctypes.CDLL("/usr/lib/libproc.dylib")
+        buf = (ctypes.c_uint64 * 12)()  # rusage_info_v0: uuid[16] + 10 contatori a 64 bit
+        if lib.proc_pid_rusage(int(pid), 0, ctypes.byref(buf)) != 0:
+            return None
+        return int(buf[2 + 7])  # uuid occupa 2 slot; ri_phys_footprint è l'8° contatore
+    except Exception:
+        return None
+
+def _mem_guard(p, flag, limit=None):
+    """Thread: ferma il processo se la sua memoria supera il tetto. Un programma che alloca e
+    scrive decine di GB metterebbe in crisi il Mac (e il modello di Gephid che gira accanto)."""
+    limit = limit or RUN_MEM_MAX
+    def loop():
+        while p.poll() is None:
+            fp = _footprint(p.pid)
+            if fp and fp > limit:
+                flag["mem"] = fp; _killpg(p); return
+            time.sleep(0.05)  # una syscall: a ~10 GB/s di scrittura si sfora al massimo di ~0,5 GB
+    threading.Thread(target=loop, daemon=True, name="gephid-memguard").start()
 
 def _killpg(p):
     try: os.killpg(p.pid, 9)
