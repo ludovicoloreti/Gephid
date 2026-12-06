@@ -26,11 +26,11 @@ fi
 MACOS="$APP/Contents/MacOS"
 RESOURCES="$APP/Contents/Resources"
 STATIC="$HERE/src/backend/static"
-PYVER="3.12.15"
-PYTAG="20261013"   # release di astral-sh/python-build-standalone
-KVER="0.19.0"      # KaTeX (+ mhchem, stessa versione)
-MARKEDV="18.1.1"   # versioni JS pinnate: build riproducibile (niente "latest" che cambia sotto i piedi)
-PURIFYV="3.4.17"
+PYVER="3.12.16"
+PYTAG="20261201"   # release di astral-sh/python-build-standalone
+KVER="0.19.1"      # KaTeX (+ mhchem, stessa versione)
+MARKEDV="18.4.0"   # versioni JS pinnate: build riproducibile (niente "latest" che cambia sotto i piedi)
+PURIFYV="3.5.1"
 HLJSV="11.12.0"    # highlight.js (bundle "common"): evidenziazione del codice, colori dai token CSS della UI
 # Un'unica lista di dipendenze per build e sviluppo; lo stamp registra i pin effettivi.
 PYDEPS="$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$HERE/requirements.txt" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
