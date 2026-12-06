@@ -549,6 +549,8 @@ func main() {
 	})
 	w.SetTitle("Gephid")
 	w.SetSize(980, 820, webview.HintNone)
+	// Sotto i 720 px l'intestazione andava a capo e «Impostazioni» finiva fuori schermo.
+	w.SetSize(720, 560, webview.HintMin)
 	// DOPO SetSize: SetSize fa setFrame+center e sovrascriverebbe il frame ripristinato dall'autosave
 	C.gephidSetupWindow(w.Window())
 	w.SetHtml(page(tx("Carico Gephid…", "Loading Gephid…"),

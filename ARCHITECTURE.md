@@ -76,7 +76,7 @@ Gephid/
 - **Instructions and documents in the `system` turn**: the pre-prompt and the chat's documents form a
   stable prefix; the frontend resends ALL the chat's attachment ids on every turn (a document attached
   at turn 1 must still count at turn 5). Attachments live in RAM only (LRU); after a backend restart
-  the UI asks to re-attach instead of answering without them. mlx-vlm 0.7.4's prefix cache does not
+  the UI asks to re-attach instead of answering without them. mlx-vlm 0.7.4's prefix cache did not (0.8.3 adds a DiffusionGemma path, not yet used)
   engage with DiffusionGemma (verified), so long documents are re-read each turn.
 - **Nothing is saved unless asked**: the current chat lives in `sessionStorage`; only "Save chat"
   writes to `~/Library/Application Support/Gephid/chats`.
@@ -102,7 +102,7 @@ Gephid/
   the `_degenerate` guard stops pathological repetition. Frontend: typewriter (rAF) with markdown
   rendered live and the diffusion visible as the block forms.
 - **Runtime**: `mlx-vlm` only (`mlx-lm` gives `Model type diffusion_gemma not supported`); test venv
-  `.venv`. Speed (M5 Max, mlx-vlm 0.7.4, 40 steps): ~89 tok/s on a long answer,
+  `.venv`. Speed (M5 Max, mlx-vlm 0.8.3, 64-step ceiling): ~139 tok/s on a long answer,
   first text after the first block (~2.4s), ~135 tok/s with Think. Default model
   `mlx-community/diffusiongemma-26B-A4B-it-8bit` (~28GB).
 

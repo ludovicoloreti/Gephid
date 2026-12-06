@@ -75,3 +75,20 @@ def test_generation_fallback_preserves_image_and_decoding_options(monkeypatch):
     D._run_generation("prompt", {"image": ["image.png"], "skip_special_tokens": True, "max_tokens": 128}, chunks.append)
     assert received == {"prompt": "prompt", "image": ["image.png"], "skip_special_tokens": True, "max_tokens": 128}
     assert chunks == ["chunk"]
+
+
+def test_api_private_di_mlx_vlm_usate_per_lo_streaming():
+    """_run_generation usa due funzioni private di mlx-vlm: se cambiano, lo streaming
+    torna a blocchi interi senza errori. Questo test lo fa notare al prossimo bump."""
+    import inspect
+    from mlx_vlm.generate import dispatch
+    from mlx_vlm.generate.diffusion import stream_diffusion_generate_from_kwargs
+    assert list(inspect.signature(dispatch._prepare_generation_inputs).parameters) == [
+        "model", "processor", "prompt", "image", "audio", "video", "kwargs"]
+    p = inspect.signature(stream_diffusion_generate_from_kwargs).parameters
+    assert "on_result" in p and "skip_special_tokens" in p
+
+
+def test_continuazione_col_ragionamento_chiude_il_canale():
+    assert D._cont_prefix(True) == "<|channel>thought\n<channel|>"
+    assert D._cont_prefix(False) == ""  # spento: lo fa già il template

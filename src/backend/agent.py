@@ -381,7 +381,7 @@ _NO_READ = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/diffuchat", "~/Library/Ke
             "~/Library/Application Support/Gephid", "~/Library/Mail", "~/Library/Messages"]
 
 
-def _profile(workdir, exec_root):
+def _profile(workdir, exec_root, readable=()):
     """Profilo sandbox-exec. Verificato dal vivo (2026-10-04):
     - NESSUNA connessione in uscita, nemmeno verso localhost: la regola "localhost:*" lasciava raggiungere
       il backend di Gephid (127.0.0.1:8890, da cui si può scrivere ovunque nella home) e una deny sulla
@@ -389,22 +389,30 @@ def _profile(workdir, exec_root):
       (le connessioni in ingresso non sono "outbound").
     - DNS (dnssd), LaunchServices (`open`) e Apple Events negati: niente uscite laterali.
     - scrittura solo nella cartella del lavoro; niente lettura dei segreti in _NO_READ.
+    - LETTURA nella home solo dove serve (6/12/2026): l'interprete, la cartella del lavoro e le
+      cartelle consentite in chat (`readable`). Prima valeva `(allow default)` con la sola lista
+      _NO_READ, e il codice approvato poteva leggere ~/.zsh_history, ~/.netrc, i token di HF o
+      cartelle mai consentite e riportarne il contenuto in chat. I metadati (stat) restano
+      leggibili: servono a risolvere i percorsi dell'interprete.
     - si può eseguire SOLO l'interprete (la sua installazione, exec_root): niente rm, sh, osascript,
       curl... nemmeno tramite subprocess/os.system; e niente segnali ad altri processi.
     NB: il bind su 0.0.0.0 NON è bloccabile da qui: lo intercetta il controllo con lsof."""
     q = lambda p: os.path.realpath(os.path.expanduser(p)).replace('"', "")
     no_read = " ".join(f'(subpath "{q(p)}")' for p in _NO_READ)
+    ok_read = " ".join(f'(subpath "{q(p)}")' for p in [workdir, *exec_root.split("\n"), *readable] if p)
     return f"""(version 1)
 (allow default)
 (deny network-outbound)
 (deny process-exec)
-(allow process-exec (subpath "{q(exec_root)}"))
+(allow process-exec {" ".join(f'(subpath "{q(r)}")' for r in exec_root.split(chr(10)))})
 (deny signal)
 (allow signal (target self))
 (deny mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.coreservices.launchservicesd") (global-name-prefix "com.apple.lsd"))
 (deny appleevent-send)
 (deny file-write*)
 (allow file-write* (subpath "{q(workdir)}") (subpath "/dev"))
+(deny file-read-data (subpath "{q("~")}"))
+(allow file-read-data {ok_read})
 (deny file-read* {no_read})
 """
 
@@ -423,7 +431,7 @@ def _loopback_only(addrs):
     return all(a.startswith("127.") or a.startswith("[::1]") or a.startswith("localhost") for a in addrs)
 
 
-def run_code(lang, code, timeout=RUN_TIMEOUT, background=False):
+def run_code(lang, code, timeout=RUN_TIMEOUT, background=False, readable=()):
     """Esegue codice in sandbox. -> {"output","exit","timeout"} oppure, in background,
     {"id","running","output"}. Un processo in background che ascolta oltre 127.0.0.1 viene fermato."""
     lang = (lang or "python").lower()
@@ -431,7 +439,8 @@ def run_code(lang, code, timeout=RUN_TIMEOUT, background=False):
     if lang in ("python", "py", "python3"):
         import sys
         src = os.path.join(work, "main.py"); cmd = [sys.executable, "-u", src]
-        exec_root = os.path.realpath(sys.base_prefix)  # l'installazione di Python (anche se è un venv)
+        # l'installazione di Python e, se è un venv, anche il venv (pyvenv.cfg, site-packages)
+        exec_root = "\n".join(sorted({os.path.realpath(sys.base_prefix), os.path.realpath(sys.prefix)}))
     elif lang in ("node", "javascript", "js"):
         node = _node_bin()
         if not node:
@@ -444,7 +453,7 @@ def run_code(lang, code, timeout=RUN_TIMEOUT, background=False):
         f.write(code)
     prof = os.path.join(work, ".sandbox.sb")
     with open(prof, "w") as f:
-        f.write(_profile(work, exec_root))
+        f.write(_profile(work, exec_root, readable))
     env = {"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work, "PYTHONDONTWRITEBYTECODE": "1", "LANG": "en_US.UTF-8"}
     full = ["/usr/bin/sandbox-exec", "-f", prof] + cmd
     # Gruppo di processi proprio (pgid = pid): Stop/timeout uccidono anche i figli, e lsof -g li vede.

@@ -177,3 +177,26 @@ def test_sandbox_niente_rm_shell_segnali(tmp_path):
         assert "45" in A.run_code("python", "print(sum(range(10)))", timeout=20)["output"]
     finally:
         import shutil; shutil.rmtree(vittima, ignore_errors=True)
+
+
+def test_sandbox_non_legge_la_home_fuori_dalle_cartelle_consentite(tmp_path):
+    """Il codice approvato legge solo l'interprete, il suo lavoro e le cartelle consentite in chat."""
+    fuori = os.path.expanduser("~/.gephid_test_segreto.txt")
+    dentro_dir = os.path.expanduser("~/.gephid_test_consentita")
+    os.makedirs(dentro_dir, exist_ok=True)
+    dentro = os.path.join(dentro_dir, "dati.txt")
+    try:
+        open(fuori, "w").write("SEGRETO")
+        open(dentro, "w").write("DATI-OK")
+        r = A.run_code("python", f"print(open({fuori!r}).read())", timeout=20)
+        assert r["exit"] != 0 and "SEGRETO" not in r["output"]
+        r = A.run_code("python", f"print(open({dentro!r}).read())", timeout=20, readable=[dentro_dir])
+        assert r["exit"] == 0 and "DATI-OK" in r["output"]
+        r = A.run_code("python", f"print(open({dentro!r}).read())", timeout=20)
+        assert r["exit"] != 0  # senza permesso in chat: negato
+        r = A.run_code("python", "import json, sqlite3, csv, re; print('import ok')", timeout=20)
+        assert "import ok" in r["output"]
+    finally:
+        for f in (fuori, dentro):
+            if os.path.exists(f): os.remove(f)
+        os.rmdir(dentro_dir)

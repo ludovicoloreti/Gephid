@@ -124,9 +124,10 @@ def load_model():
 # modello su un solo thread: tutto il lavoro del modello passa da qui.
 import queue
 class Job:
-    __slots__ = ("fn", "q", "cancel")
+    __slots__ = ("fn", "q", "cancel", "started")
     def __init__(self, fn):
         self.fn = fn
+        self.started = threading.Event()  # il worker l'ha preso: da qui vale JOB_EVENT_TIMEOUT
         self.q = queue.Queue()          # eventi: ("delta",s)/("status",s)/("done",tps,dt)/("error",m)/("end",)
         self.cancel = threading.Event()  # settato dal thread HTTP se il client sparisce
 JOBS = queue.Queue()
@@ -141,6 +142,9 @@ def _model_worker():
     try:
         while True:
             job = JOBS.get()
+            if job.cancel.is_set():  # il client se n'è andato mentre aspettava in coda
+                job.q.put(("end",)); continue
+            job.started.set()
             try:
                 job.fn(job)
             except Exception as e:
@@ -149,8 +153,6 @@ def _model_worker():
                 job.q.put(("end",))
     finally:
         _WORKER_ALIVE.clear()  # worker uscito (es. fault non gestibile): i job futuri falliscono subito invece di appendersi
-def start_worker():
-    threading.Thread(target=_model_worker, daemon=True, name="gephid-model").start()
 def stream_job(job, emit):
     """Esegue un Job sul worker e riversa i suoi eventi sul socket via emit() (thread HTTP)."""
     if not _WORKER_ALIVE.is_set():  # worker non attivo: fallisci subito invece di appendere il client per sempre
@@ -159,7 +161,15 @@ def stream_job(job, emit):
     while True:
         try:
             ev = job.q.get(timeout=JOB_EVENT_TIMEOUT)
-        except queue.Empty:  # nessun evento per troppo tempo -> worker incastrato e non recuperabile
+        except queue.Empty:
+            if not job.started.is_set():
+                # Ancora in coda dietro un altro lavoro (una risposta lunga, un OCR di molte
+                # pagine): non è un blocco. Prima il timeout partiva dall'accodamento e
+                # uccideva anche la generazione sana in corso. Keep-alive per accorgersi
+                # se il client se n'è andato.
+                if emit({}) is False: job.cancel.set(); break
+                continue
+            # nessun evento per troppo tempo da un job PARTITO -> worker incastrato
             job.cancel.set()
             if IS_BUNDLED:  # nel bundle: esco, così la supervisione del launcher riavvia un backend pulito
                 emit({"error": "Il motore locale si è bloccato, lo riavvio."})
@@ -251,6 +261,14 @@ def genera(messages, steps, max_tokens):
     text, tps, dt = genera_stream(messages, steps, max_tokens, lambda d: True)
     return text, tps, dt
 
+def _cont_prefix(think):
+    """Continuazione di una risposta interrotta. Con il ragionamento spento il template chiude già
+    il canale del pensiero (vuoto) dopo `<|turn>model`; acceso, invece, il turno resta aperto e il
+    modello, ripartendo, potrebbe aprire `<|channel>thought` IN MEZZO alla risposta: ChannelSplitter
+    nasconderebbe come pensiero tutto ciò che segue. Il pensiero di una risposta già a metà è
+    concluso: lo si chiude vuoto prima del parziale."""
+    return "<|channel>thought\n<channel|>" if think else ""
+
 def genera_stream(messages, steps, max_tokens, on_delta, images=None, on_event=None, reveal=False,
                   cont=False, think=False, on_thought=None, tools=None, on_tool_call=None):
     """Invoca on_delta(testo) per ogni pezzo di RISPOSTA generato (streaming).
@@ -273,12 +291,12 @@ def genera_stream(messages, steps, max_tokens, on_delta, images=None, on_event=N
         partial = ""
         tmpl_msgs = messages
         if cont and messages and messages[-1].get("role") == "assistant":
-            partial = messages[-1].get("content", "") or ""
+            partial = _cont_prefix(think) + (messages[-1].get("content", "") or "")
             tmpl_msgs = messages[:-1]
         formatted = _vlm_tmpl(PROC, getattr(MODELO, "config", None), tmpl_msgs, num_images=len(images), **tmpl_kw) + partial
     elif cont and messages and messages[-1].get("role") == "assistant":
         # CONTINUAZIONE: il prompt finisce col parziale assistant (turno non chiuso) -> il modello prosegue da lì
-        partial = messages[-1].get("content", "") or ""
+        partial = _cont_prefix(think) + (messages[-1].get("content", "") or "")
         formatted = TOK.apply_chat_template(messages[:-1], add_generation_prompt=True, tokenize=False, **tmpl_kw) + partial
     else:
         formatted = TOK.apply_chat_template(messages, add_generation_prompt=True, tokenize=False, **tmpl_kw)
@@ -384,7 +402,10 @@ def _run_generation(formatted, kw, on_chunk):
         image = prepared_kw.pop("image", None)
         skip = bool(prepared_kw.pop("skip_special_tokens", False))
         ids, pv, mask, prepared_kw = _D._prepare_generation_inputs(MODELO, PROC, formatted, image, None, None, prepared_kw)
-    except Exception:
+    except Exception as e:
+        # Ripiego visibile nel log: se un aggiornamento di mlx-vlm cambia le API private,
+        # lo streaming torna a blocchi interi e la vista della diffusione si ferma.
+        print(f"_run_generation: ripiego su stream_generate ({type(e).__name__}: {e})", flush=True)
         for c in stream_generate(MODELO, PROC, prompt=formatted, **kw):
             if on_chunk(c) is False: break
         return
@@ -487,7 +508,8 @@ def run_tool(job, name, a, docs):
             preview = f"{a.get('linguaggio', 'python')}{' · in background' if a.get('in_background') else ''}\n\n{code}"
             if not _ask_confirm(job, name, _tool_label(name, a), preview):
                 return "L'utente ha negato l'azione."
-            r = agent.run_code(str(a.get("linguaggio", "python")), code, background=bool(a.get("in_background")))
+            r = agent.run_code(str(a.get("linguaggio", "python")), code, background=bool(a.get("in_background")),
+                               readable=sorted(_grants()))
             if "id" in r:
                 job.q.put(("procs", agent.procs_status()))
                 return (f"Processo avviato in background (id {r['id']})" + (f", in ascolto su {', '.join(r.get('listen') or [])}" if r.get("listen") else "")
@@ -789,6 +811,7 @@ def run_on_worker(fn):
         try:
             ev = job.q.get(timeout=JOB_EVENT_TIMEOUT)
         except queue.Empty:
+            if not job.started.is_set(): continue  # in coda dietro un altro lavoro: aspetta
             raise RuntimeError("il motore locale non risponde")
         if ev[0] == "status": continue  # keep-alive: il worker sta ancora lavorando
         if ev[0] == "error": box["err"] = ev[1]
@@ -1021,7 +1044,9 @@ def map_reduce_summarize(text, budget_tok, on_status, cancel=None, depth=0):
 
 def build_doc_context(doc_ids, on_status, cancel=None):
     """Assembla il testo dei documenti allegati entro DOC_CTX (map-reduce se serve, con cache)."""
-    docs = [(i, INGEST[i]["name"], INGEST[i]["text"]) for i in doc_ids if i in INGEST and INGEST[i]["kind"] == "doc"]
+    with INGEST_LOCK:  # l'eviction può togliere una voce fra il controllo e la lettura
+        docs = [(i, e["name"], e["text"]) for i in doc_ids
+                for e in [INGEST.get(i)] if e is not None and e["kind"] == "doc"]
     if not docs: return ""
     combined = "\n\n".join(f"===== DOCUMENTO: {n} =====\n{t}" for _, n, t in docs)
     if count_tokens(combined) <= DOC_CTX:

@@ -17,7 +17,7 @@
     --bg:#0b0e14;--bg-deep:#070a10;--surface:#0f131c;--titlebar:#10141c;--header-border:#161d2a;--line:#11161f;
     --panel:#141925;--panel2:#1c2333;--seg-track:#161d2a;
     --accent:#4169E1;--accent-text:#8ab0ff;--live:#3DF9A6;--live-dot:#3DF9A6;
-    --text:#e6edf3;--text-soft:#cbd5e1;--dim:#8b98a5;--dim2:#5d6675;--mono-dim:#46506b;
+    --text:#e6edf3;--text-soft:#cbd5e1;--dim:#8b98a5;--dim2:#7a8696;--mono-dim:#68738a;
     --border:#222b3a;--border-soft:#1f2838;--field-bg:#0b0e14;--field-border:#1b2230;
     --turn-done:#243049;--turn-stream:#2f3d57;--user-border:#4169E1;--you:#8ab0ff;--seg-off:#1c2840;
     --chip-live-border:#1f3b2c;--chip-live-bg:#0e1a14;
@@ -30,7 +30,7 @@
     --bg:#f4f6f9;--bg-deep:#e9edf3;--surface:#ffffff;--titlebar:#e9edf3;--header-border:#e3e8f0;--line:#eef1f6;
     --panel:#ffffff;--panel2:#eef1f6;--seg-track:#eef1f6;
     --accent:#4169E1;--accent-text:#2f54c9;--live:#067a45;--live-dot:#0c9e68;
-    --text:#1a1f29;--text-soft:#465061;--dim:#5d6675;--dim2:#9aa4b2;--mono-dim:#9aa4b2;
+    --text:#1a1f29;--text-soft:#465061;--dim:#5d6675;--dim2:#6b7585;--mono-dim:#6b7585;
     --border:#dde3ec;--border-soft:#dde3ec;--field-bg:#ffffff;--field-border:#dde3ec;
     --turn-done:#d7deea;--turn-stream:#c5cfdf;--user-border:#4169E1;--you:#2f54c9;--seg-off:#dbe2ee;
     --chip-live-border:#bfe6d4;--chip-live-bg:#e7f6ee;
@@ -53,6 +53,8 @@
   @keyframes gdash{to{stroke-dashoffset:-64}}
   @keyframes grec{0%{box-shadow:0 0 0 0 rgba(255,92,92,.5)}100%{box-shadow:0 0 0 9px rgba(255,92,92,0)}}
   @keyframes gslide{0%{left:-35%}100%{left:100%}}
+  @media (max-width:760px){.hd .badge{display:none}.hd .tbtn span{display:none}.hd .tbtn{padding:0;width:38px;height:38px;justify-content:center}.hd{gap:10px;padding:0 14px}}
+  .msg pre{max-width:100%;overflow-x:auto}
   @media (prefers-reduced-motion:reduce){*{animation-duration:.001ms!important;animation-iteration-count:1!important}}
 
   /* header */
@@ -79,7 +81,7 @@
   .log>:first-child{margin-top:auto}
   .turn{display:flex;gap:18px}
   .gutter{width:72px;flex:none;text-align:right;font-size:14px;padding-top:3px}
-  .gutter.gep{color:var(--live);display:flex;align-items:center;justify-content:flex-end;gap:5px}
+  .gutter.gep{color:var(--live);display:flex;align-items:flex-start;justify-content:flex-end;gap:5px}
   .gutter.gep .dot{width:6px;height:6px;border-radius:50%;background:var(--live-dot)}
   .gutter.you{color:var(--you);letter-spacing:.03em}
   .cbody{flex:1;min-width:0;border-left:2px solid var(--turn-done);padding-left:16px;padding-right:12px;line-height:1.6}  /* padding-right: allinea il testo chat al tasto invia (rientrato di ~12px nel box input) */
@@ -119,7 +121,7 @@
   .turn.editing .cbody{border-left-color:var(--amber)}
   .turn.user .meta{opacity:0;transition:opacity .15s;margin-top:6px}
   .turn.user:hover .meta,.turn.user .meta:focus-within{opacity:1}
-  .msg table{border-collapse:collapse;margin:11px 0;font-size:.95em}
+  .msg table{border-collapse:collapse;margin:11px 0;font-size:.95em;display:block;max-width:100%;overflow-x:auto}
   .msg th,.msg td{border:1px solid var(--border);padding:6px 11px;text-align:left}
   .msg a{color:var(--accent-text)}
   .msg>*:first-child{margin-top:0}.msg>*:last-child{margin-bottom:0}
@@ -313,9 +315,9 @@
   <span class="brand">Gephid</span>
   <span class="badge mono"><span class="dot"></span><span data-i18n="privato · locale">private · local</span></span>
   <div class="tools">
-    <button class="tbtn" id="btnNew"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke-width="2.2" stroke-linecap="round"></path></svg><span data-i18n="Nuova chat">New chat</span></button>
-    <button class="tbtn" id="btnExport"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 20h14" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path></svg><span data-i18n="Esporta">Export</span></button>
-    <button class="tbtn" id="btnSettings"><svg width="15" height="15" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4" stroke-width="2"></circle><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.2A1.6 1.6 0 0 0 6.6 19l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0-1.1-2.7H2a2 2 0 1 1 0-4h.2A1.6 1.6 0 0 0 3.3 6.6l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 3.3V3a2 2 0 1 1 4 0v.2A1.6 1.6 0 0 0 17.4 4.4l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0 1.1 2.7H21a2 2 0 1 1 0 4h-.2a1.6 1.6 0 0 0-1.4 1z" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg><span data-i18n="Impostazioni">Settings</span></button>
+    <button class="tbtn" id="btnNew" title="New chat" data-i18n-title="Nuova chat"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke-width="2.2" stroke-linecap="round"></path></svg><span data-i18n="Nuova chat">New chat</span></button>
+    <button class="tbtn" id="btnExport" title="Export" data-i18n-title="Esporta"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 20h14" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path></svg><span data-i18n="Esporta">Export</span></button>
+    <button class="tbtn" id="btnSettings" title="Settings" data-i18n-title="Impostazioni"><svg width="15" height="15" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4" stroke-width="2"></circle><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.2A1.6 1.6 0 0 0 6.6 19l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0-1.1-2.7H2a2 2 0 1 1 0-4h.2A1.6 1.6 0 0 0 3.3 6.6l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 3.3V3a2 2 0 1 1 4 0v.2A1.6 1.6 0 0 0 17.4 4.4l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0 1.1 2.7H21a2 2 0 1 1 0 4h-.2a1.6 1.6 0 0 0-1.4 1z" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg><span data-i18n="Impostazioni">Settings</span></button>
   </div>
 </div>
 
@@ -359,7 +361,7 @@
       <div class="sect"><div class="slabel mono" data-i18n="Dettatura vocale">Voice dictation</div>
         <div class="seg" data-seg="dict"><span class="o" data-v="off" data-i18n="Off">Off</span><span class="o" data-v="on" data-i18n="Microfono">Microphone</span></div></div>
       <div class="sect"><div class="slabel mono" style="margin-bottom:16px" data-i18n="Generazione">Generation</div>
-        <div class="srow"><div><div class="rl">Denoising steps</div><div class="rh" data-i18n="16–64 · più alto = più nitido">16–64 · higher = sharper</div></div>
+        <div class="srow"><div><div class="rl">Max denoising steps</div><div class="rh" data-i18n="16–64 · tetto: il modello si ferma prima quando è sicuro">16–64 · ceiling: the model stops early once confident</div></div>
           <div class="stepper" data-step="denoise"><span class="b l">−</span><span class="v mono">48</span><span class="b r">+</span></div></div>
         <div class="srow"><div><div class="rl">Max tokens</div><div class="rh" data-i18n="tetto anti-troncamento">anti-truncation ceiling</div></div>
           <div class="stepper" data-step="maxtok"><span class="b l">−</span><span class="v mono">32768</span><span class="b r">+</span></div></div>
@@ -789,7 +791,7 @@ async function generate(opts){
   const head=el('div','dn-head mono'); head.innerHTML='<span style="color:var(--live)">denoise <span class="dnc">0/'+curSteps+'</span></span><span class="pipe">|</span><span style="color:var(--accent-text)">'+tr('block')+' <span class="blk">1</span></span><span class="pipe">|</span><span style="color:var(--dim)"><span class="secs">0s</span></span>';
   const bar=el('div','dn-bar'); buildSeg(bar);
   const body= opts.body || el('div','stream-txt');
-  const foot=el('div','meta mono'); foot.innerHTML='<button class="stop"><span class="sq"></span>Stop</button><span class="tps"><span class="toks">0</span> tok/s · '+curSteps+' step</span>';
+  const foot=el('div','meta mono'); foot.innerHTML='<button class="stop"><span class="sq"></span>Stop</button><span class="tps"><span class="toks">—</span> tok/s · max '+curSteps+' step</span>';
   if(opts.body){ sb.insertBefore(head,body); sb.insertBefore(bar,body); sb.appendChild(foot); }
   else { sb.appendChild(head); sb.appendChild(bar); sb.appendChild(body); sb.appendChild(foot); }
   foot.querySelector('.stop').onclick=()=>{ genStopped=true; denyPending(); if(aborter)aborter.abort(); };
@@ -890,7 +892,7 @@ async function generate(opts){
   const done=el('div','meta mono');
   // tps autoritativo del backend (token/sec veri); fallback a stima token≈char/4 sul solo testo generato ora
   const tps=finalTps?Math.round(finalTps):Math.round(((acc.length-base.length)/4)/Math.max(1,(Date.now()-t0)/1000));
-  done.innerHTML=metaHTML()+'<span class="tps">'+tps+' tok/s · '+curSteps+' step</span>';
+  done.innerHTML=metaHTML()+'<span class="tps">'+tps+' tok/s · max '+curSteps+' step</span>';
   sb.appendChild(done); scrollDown();
   const live=$('#a11yLive'); if(live) live.textContent=(LANG==='it'?'Risposta completata':'Response complete');  // VoiceOver: annuncia la fine
 }
