@@ -21,6 +21,9 @@ Gephid/
 │   │   ├── channels.py       # splits the model stream: answer / thought / tool calls
 │   │   ├── agent.py          # agent tools: calculator, doc search, working-folder files, code sandbox
 │   │   ├── store.py          # chats saved ON REQUEST (nothing is saved by default)
+│   │   ├── extract.py        # text from attachments (PDF, docx, xlsx, eml), PDF↔images, chat→PDF
+│   │   ├── hub.py            # models on disk, HuggingFace download/update (network only on request)
+│   │   ├── textutil.py       # stateless text helpers: emoji filter, degeneration check, truncation
 │   │   ├── page.html         # UI (HTML/CSS/JS), re-read from disk when it changes
 │   │   └── static/           # vendored libraries: marked, DOMPurify, highlight.js, KaTeX (+ mhchem) + fonts
 │   └── launcher/
@@ -76,7 +79,7 @@ Gephid/
 - **Instructions and documents in the `system` turn**: the pre-prompt and the chat's documents form a
   stable prefix; the frontend resends ALL the chat's attachment ids on every turn (a document attached
   at turn 1 must still count at turn 5). Attachments live in RAM only (LRU); after a backend restart
-  the UI asks to re-attach instead of answering without them. mlx-vlm 0.7.4's prefix cache did not (0.8.3 adds a DiffusionGemma path, not yet used)
+  the UI asks to re-attach instead of answering without them. text-only prompts use chunked prefill and an in-RAM prefix cache (mlx-vlm 0.8.3, measured up to 128k tokens); prompts with images keep the old single-pass limits
   engage with DiffusionGemma (verified), so long documents are re-read each turn.
 - **Nothing is saved unless asked**: the current chat lives in `sessionStorage`; only "Save chat"
   writes to `~/Library/Application Support/Gephid/chats`.

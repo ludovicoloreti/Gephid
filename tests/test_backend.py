@@ -92,3 +92,21 @@ def test_api_private_di_mlx_vlm_usate_per_lo_streaming():
 def test_continuazione_col_ragionamento_chiude_il_canale():
     assert D._cont_prefix(True) == "<|channel>thought\n<channel|>"
     assert D._cont_prefix(False) == ""  # spento: lo fa già il template
+
+
+def test_run_generation_non_perde_le_opzioni(monkeypatch):
+    """mlx-vlm 0.8.x: _prepare_generation_inputs restituisce solo i dati del processore e aggiorna
+    sul posto il dict delle opzioni. Gephid usava il valore restituito e perdeva max_tokens & co."""
+    from mlx_vlm.generate import dispatch, diffusion
+    def finta_prepare(model, processor, prompt, image, audio, video, kwargs):
+        kwargs.update({"mm_token_type_ids": None})
+        return "ids", None, "mask", {"mm_token_type_ids": None}
+    visti = {}
+    def finta_sdg(model, proc, tok, ids, pv, mask, sids, kw, **k):
+        visti.update(kw); return iter(())
+    monkeypatch.setattr(dispatch, "_prepare_generation_inputs", finta_prepare)
+    monkeypatch.setattr(diffusion, "stream_diffusion_generate_from_kwargs", finta_sdg)
+    monkeypatch.setattr(diffusion, "is_diffusion_model", lambda m: True)
+    D._run_generation("prompt", {"max_tokens": 77, "max_denoising_steps": 9, "prefill_step_size": 2048}, lambda c: True)
+    assert visti.get("max_tokens") == 77 and visti.get("max_denoising_steps") == 9
+    assert visti.get("prefill_step_size") == 2048

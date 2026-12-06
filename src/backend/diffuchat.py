@@ -7,6 +7,11 @@ UI: page.html su /. Temi, impostazioni, markdown + KaTeX.
 import http.server, json, threading, time, sys, os, hashlib, base64, subprocess, tempfile, uuid, io, re
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # moduli accanto (channels, store, agent)
 from channels import ChannelSplitter, strip_markers, clean_draft
+from textutil import _EMOJI, _KEEP_SYMBOLS, _strip_emoji, _DEGEN_RUN, _degenerate, _chunk_by_chars, _truncate_head_tail
+from extract import (UPLOAD_DIR, IMG_EXT, MAX_DECOMPRESSED, MAX_PDF_PAGES, MAX_PDF_RENDER_PAGES, _html_to_text,
+                     _check_zip_bomb, _extract_text, _render_pdf_to_images, _html_to_pdf)
+from hub import (list_local_models, _DL, _DL_LOCK, _online, _hf_cache_dir, local_revision, _sibling_oid,
+                 _missing_files, model_update_info, model_cached, download_model_stream)
 def _draft(d):
     d = clean_draft(d or "")
     return _strip_emoji(d) if d else None
@@ -112,6 +117,8 @@ def load_model():
     try:
         MODELO, PROC = load(MODEL)
         TOK = PROC.tokenizer if hasattr(PROC, "tokenizer") else PROC
+        global APC
+        APC = _make_apc()
         MODEL_OK = True
         print(f"Modello caldo in {time.time()-t0:.0f}s — http://localhost:{PORT}", flush=True)
     except Exception as e:
@@ -188,58 +195,6 @@ def stream_job(job, emit):
         elif ev[0] == "error": ok = emit({"error": ev[1]})
         if ok is False: job.cancel.set()  # client disconnesso -> ferma il worker
 
-# Niente emoji/emoticon nell'output del modello: rimozione deterministica
-# (range emoji; le frecce U+2190-21FF come "→" restano, sono testo legittimo).
-# NB: il blocco U+2600-27BF (Misc Symbols + Dingbats) NON è solo emoji: contiene glifi di testo
-# che il modello usa legittimamente (✓ ✗ ★ ☆ ⚠ ❯ ✦ ➤ ✱ ...). Quelli vanno protetti, altrimenti
-# una checklist ("✓ fatto", "✗ errore") o un avviso ("⚠ nota") perderebbe i caratteri.
-_EMOJI = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF\U0000FE00-\U0000FE0F\U0000200D\U000020E3]+")
-# whitelist: simboli TESTUALI/funzionali che il modello usa in markdown/prosa (NON emoji decorative).
-# Le emoji vere (anche ❤ ✨ ⚙ ☀ ⚡ ➡ ➕) NON sono qui -> vengono rimosse. Le frecce → (U+2192) sono
-# fuori dal range di _EMOJI, quindi già salve.
-_KEEP_SYMBOLS = set("✓✔✕✖✗✘"   # spunte e croci (checklist, esiti)
-                    "★☆"        # stelle (rating)
-                    "⚠"         # avviso
-                    "❯❮❭❬➤"    # chevron / puntatori (usati come bullet)
-                    "☐☑☒"       # checkbox / ballot (liste task)
-                    "♀♂"        # segni biologici
-                    "♪♫♩♬"      # note musicali
-                    "♠♣♥♦")     # semi delle carte
-def _strip_emoji(s):
-    if not s:
-        return s
-    return _EMOJI.sub(lambda m: "".join(ch for ch in m.group(0) if ch in _KEEP_SYMBOLS), s)
-
-def _html_to_pdf(html, footer=""):
-    """Rende un documento HTML in un PDF con testo selezionabile (pymupdf/fitz Story).
-    Usato dall'export chat in PDF: niente html2canvas lato browser (produceva PDF vuoti).
-    `footer`: stringa stampata in fondo a OGNI pagina."""
-    # 'pymupdf' è il nome vero del modulo; 'fitz' resta solo come shim legacy (`from pymupdf import *`)
-    # e va verso la rimozione. Il resto del file importa già pymupdf: qui allineiamo.
-    import pymupdf as fitz
-    buf = io.BytesIO()
-    story = fitz.Story(html=html)
-    writer = fitz.DocumentWriter(buf)
-    MEDIA = fitz.paper_rect("a4")
-    AREA = MEDIA + (40, 40, -40, -52)  # margine inferiore extra: spazio per il footer
-    more = 1
-    while more:
-        dev = writer.begin_page(MEDIA)
-        more, _ = story.place(AREA)
-        story.draw(dev)
-        writer.end_page()
-    writer.close()
-    if not footer:
-        return buf.getvalue()
-    # footer in fondo a OGNI pagina: riapro il PDF e lo stampo con insert_textbox (più affidabile dello Story)
-    doc = fitz.open("pdf", buf.getvalue())
-    rect = fitz.Rect(40, MEDIA.height - 34, MEDIA.width - 40, MEDIA.height - 14)
-    for pg in doc:
-        pg.insert_textbox(rect, footer, fontsize=8, fontname="cour", color=(0.60, 0.64, 0.70), align=fitz.TEXT_ALIGN_CENTER)
-    out = doc.tobytes()
-    doc.close()
-    return out
-
 def system_message(doc_ctx=""):
     """Turno `system` nativo del template: pre-prompt (CFG['system_prompt']) + documenti della chat.
     Sta in TESTA al prompt e resta identico da un turno all'altro (prefisso stabile). NB: la prefix
@@ -300,8 +255,10 @@ def genera_stream(messages, steps, max_tokens, on_delta, images=None, on_event=N
         formatted = TOK.apply_chat_template(messages[:-1], add_generation_prompt=True, tokenize=False, **tmpl_kw) + partial
     else:
         formatted = TOK.apply_chat_template(messages, add_generation_prompt=True, tokenize=False, **tmpl_kw)
-    kw = {"max_tokens": int(max_tokens), "max_denoising_steps": int(steps), "skip_special_tokens": True}
+    kw = {"max_tokens": int(max_tokens), "max_denoising_steps": int(steps), "skip_special_tokens": True,
+          "prefill_step_size": PREFILL_STEP}
     if images: kw["image"] = images
+    elif APC is not None: kw["_apc_manager"] = APC  # solo testo: il percorso a checkpoint della libreria
     # "Formazione dal rumore": se reveal=True abilita gli unmasking-draft -> il modello emette
     # lo stato intermedio di ogni blocco (token rivelati + [Mask]) ad ogni 'interval' step, così
     # la UI mostra lo skeleton che si forma. Costa un po' di velocità -> è un toggle nelle Impostazioni.
@@ -401,7 +358,12 @@ def _run_generation(formatted, kw, on_chunk):
         prepared_kw = dict(kw)
         image = prepared_kw.pop("image", None)
         skip = bool(prepared_kw.pop("skip_special_tokens", False))
-        ids, pv, mask, prepared_kw = _D._prepare_generation_inputs(MODELO, PROC, formatted, image, None, None, prepared_kw)
+        # In mlx-vlm 0.8.x il quarto valore restituito contiene SOLO i dati estratti dal processore
+        # (es. mm_token_type_ids) e le opzioni restano nel dict passato, aggiornato sul posto. Usare
+        # il valore restituito al posto del dict (come con la 0.7.x) faceva sparire max_tokens,
+        # max_denoising_steps, prefill_step_size e la vista della diffusione (6/12/2026).
+        ids, pv, mask, extra = _D._prepare_generation_inputs(MODELO, PROC, formatted, image, None, None, prepared_kw)
+        prepared_kw.update(extra or {})
     except Exception as e:
         # Ripiego visibile nel log: se un aggiornamento di mlx-vlm cambia le API private,
         # lo streaming torna a blocchi interi e la vista della diffusione si ferma.
@@ -553,25 +515,13 @@ def agent_loop(job, msgs, steps, mtok, gen_kw, docs):
                                                                        "function": {"name": name, "arguments": args}}]},
                   {"role": "tool", "tool_call_id": cid, "name": name, "content": result[:TOOL_RESULT_MAX]}]
         # guard GPU: prompt+output entro SAFE_SEQ (attenzione ~seq^2). Se sfora, accorcia l'ultimo risultato.
-        room = SAFE_SEQ - 2048 - _ntok(convo)
+        cap_seq = seq_cap(bool(gen_kw.get("images")))
+        room = cap_seq - 2048 - _ntok(convo)
         if room < 0:
             convo[-1]["content"] = _truncate_head_tail(convo[-1]["content"], max(500, (TOOL_RESULT_MAX // 4) + room))
-        mtok = max(TOK_MIN, min(mtok, SAFE_SEQ - _ntok(convo)))
+        mtok = max(TOK_MIN, min(mtok, cap_seq - _ntok(convo)))
     gen_kw["on_delta"]("\n\n[Ho raggiunto il limite di passi dell'agente.]")
     return tps, round(tot_dt, 1)
-
-_DEGEN_RUN = re.compile(r"([.,])\1{24,}")  # 25+ punti o virgole di fila (spam patologico)
-def _degenerate(tail):
-    """Rileva SOLO degenerazione patologica chiara: PAROLE vere ripetute all'infinito, o lunghe
-    sequenze di punti/virgole. NB: NON guarda spazi/underscore/simboli né la diversità di caratteri,
-    altrimenti ucciderebbe ASCII art, diagrammi, tabelle e codice allineato (legittimamente pieni di
-    run di spazi/_/| e a bassa diversità)."""
-    w = [x for x in tail.split() if any(c.isalnum() for c in x)]  # conta solo "parole" reali
-    if len(w) >= 50 and (len(set(w)) / len(w)) < 0.20:
-        return True
-    if _DEGEN_RUN.search(tail):
-        return True
-    return False
 
 def count_tokens(text):
     try: return len(TOK.encode(text))
@@ -595,115 +545,44 @@ MAX_SEQ = _gpu_seq_cap()                  # limite fisico del singolo buffer di 
 SAFE_SEQ = max(4096, int(MAX_SEQ * 0.82)) # tetto prompt+output con margine per altri buffer
 print(f"tetto sequenza GPU: MAX_SEQ={MAX_SEQ}, SAFE_SEQ={SAFE_SEQ}", flush=True)
 
+# Prompt di SOLO TESTO: mlx-vlm 0.8.3 legge il prompt a blocchi (prefill_step_size) e il buffer
+# di attenzione diventa blocco × lunghezza invece di lunghezza². Misurato il 6/12/2026 su M5 Max
+# (DiffusionGemma 26B-A4B 8-bit, blocchi da 2048): picco 28,6 GiB a 20k token, 29,4 a 64k,
+# 34,7 a 100k (anche con 3000 token di risposta), 37 a 128k; codice nascosto a metà ritrovato
+# ogni volta; 20k letti in 6 s invece di 11. Con immagini il prompt passa ancora in un colpo
+# solo (la libreria non spezza i blocchi visivi), quindi lì resta SAFE_SEQ.
+PREFILL_STEP = 2048
+TEXT_SEQ = 131072  # misurato fino a 128k
+def seq_cap(images=False):
+    """Tetto prompt+output: alto per il solo testo se il modello sa leggere a blocchi."""
+    if images or MODELO is None: return SAFE_SEQ
+    lm = getattr(MODELO, "language_model", None)
+    chunked = any(hasattr(o, "chunked_prefill_policy") for o in (MODELO, lm) if o is not None)
+    return TEXT_SEQ if chunked else SAFE_SEQ
+def doc_ctx(images=False):
+    """Token di documenti da mandare interi prima di comprimerli con map-reduce."""
+    return max(8000, min(112000, seq_cap(images) - 19000)) if not images else DOC_CTX
+
+# Cache del prefisso (APC, solo RAM, niente disco: i documenti non devono finire su file).
+# Sullo stesso documento da 40k token il secondo turno passa da 12,7 s a 0,8 s; a 128k da 83 s
+# a 2,5 s (dal terzo turno). Tetto esplicito 8 GiB; misurati ~2,5 GiB a 40k e ~6 a 128k.
+APC = None
+APC_MAX_GB = 8
+def _make_apc():
+    try:
+        from mlx_vlm.apc import APCManager
+        return APCManager(overrides={"memory_max_gb": APC_MAX_GB})
+    except Exception as e:
+        print("cache del prefisso non disponibile:", e, flush=True); return None
+
 # ---------- ALLEGATI: immagini (vision) + documenti (estrazione testo) ----------
 # budget token per i documenti nel prompt: non la finestra di contesto, ma quanto la GPU regge.
 # Oltre, build_doc_context comprime con map-reduce (legge tutto il documento a pezzi).
 DOC_CTX = max(8000, SAFE_SEQ // 2)
-UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "gephid-uploads")
 INGEST = {}        # id -> {"kind":"image"/"doc","name","path"(img)/"text"(doc),"tokens"}
 INGEST_LOCK = threading.Lock()   # protegge INGEST/INGEST_CANCELS (handler HTTP concorrenti)
 INGEST_CANCELS = {}  # cancel_token -> threading.Event: la × sul chip annulla l'OCR anche lato server
 IMG_TOKENS = 320   # stima prudente dei token di un'immagine nel prompt (Gemma: ~256 soft token + marcatori)
-IMG_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".tiff"}
-
-MAX_DECOMPRESSED = 300 * 1024 * 1024  # 300MB: difesa contro "zip bomb" in docx/xlsx
-MAX_PDF_PAGES = 5000
-
-def _html_to_text(s):
-    import re, html as _h
-    s = re.sub(r"(?is)<(script|style|head).*?</\1>", " ", s)
-    s = re.sub(r"(?is)<br\s*/?>", "\n", s)
-    s = re.sub(r"(?is)</(p|div|tr|li|h[1-6]|table)>", "\n", s)
-    s = re.sub(r"(?s)<[^>]+>", " ", s)
-    s = _h.unescape(s)
-    s = re.sub(r"[ \t]+", " ", s)
-    s = re.sub(r"\n[ \t]*\n[ \t]*\n+", "\n\n", s)
-    return s.strip()
-
-def _check_zip_bomb(data):
-    import zipfile
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            total = sum(i.file_size for i in z.infolist())
-            if total > MAX_DECOMPRESSED:
-                raise ValueError("File troppo grande una volta decompresso.")
-    except zipfile.BadZipFile:
-        raise ValueError("File non valido.")
-
-def _extract_text(name, data):
-    ext = os.path.splitext(name)[1].lower()
-    if ext == ".pdf":
-        from pypdf import PdfReader
-        r = PdfReader(io.BytesIO(data))
-        if len(r.pages) > MAX_PDF_PAGES:
-            raise ValueError(f"PDF con troppe pagine ({len(r.pages)}).")
-        return "\n\n".join((p.extract_text() or "") for p in r.pages)
-    if ext == ".docx":
-        _check_zip_bomb(data)
-        import docx
-        from docx.table import Table
-        from docx.text.paragraph import Paragraph
-        doc = docx.Document(io.BytesIO(data))
-        out = []
-        # itera il body in ordine: paragrafi E tabelle (doc.paragraphs da solo perde le tabelle,
-        # dove spesso stanno i dati). Le righe di tabella escono come TSV.
-        for child in doc.element.body.iterchildren():
-            tag = child.tag.rsplit("}", 1)[-1]
-            if tag == "p":
-                out.append(Paragraph(child, doc).text)
-            elif tag == "tbl":
-                for row in Table(child, doc).rows:
-                    out.append("\t".join(c.text.strip() for c in row.cells))
-        return "\n".join(out)
-    if ext in (".xlsx", ".xlsm"):
-        _check_zip_bomb(data)
-        import openpyxl
-        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-        out = []
-        for ws in wb.worksheets:
-            out.append("### Foglio: " + str(ws.title))
-            for row in ws.iter_rows(values_only=True):
-                out.append("\t".join("" if c is None else str(c) for c in row))
-        return "\n".join(out)
-    if ext == ".eml":
-        import email
-        from email import policy
-        msg = email.message_from_bytes(data, policy=policy.default)
-        out = []
-        for h in ("From", "To", "Date", "Subject"):
-            if msg[h]: out.append(f"{h}: {msg[h]}")
-        out.append("")
-        try:
-            body = msg.get_body(preferencelist=("plain", "html"))
-        except Exception:
-            body = None
-        if body is not None:
-            content = body.get_content()
-            if body.get_content_type() == "text/html":
-                content = _html_to_text(content)
-            out.append(content)
-        else:  # niente body strutturato: ripiega sul testo grezzo ripulito
-            out.append(_html_to_text(data.decode("utf-8", "ignore")))
-        return "\n".join(out).strip()
-    return data.decode("utf-8", "ignore")  # txt/md/csv/codice/json/...
-
-MAX_PDF_RENDER_PAGES = 8  # PDF scansionato: quante pagine rendere in immagini per la vision
-
-def _render_pdf_to_images(fid, data, pages=None):
-    """Rende in PNG le pagine indicate (indici 0-based); default: le prime MAX_PDF_RENDER_PAGES."""
-    import pymupdf
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    doc = pymupdf.open(stream=data, filetype="pdf")
-    idxs = [i for i in (pages if pages is not None else range(MAX_PDF_RENDER_PAGES)) if i < doc.page_count]
-    paths = []
-    for i in idxs:
-        pix = doc.load_page(i).get_pixmap(dpi=200)  # 200 dpi: buona resa per OCR
-        p = os.path.join(UPLOAD_DIR, f"{fid}_p{i}.png")
-        pix.save(p)
-        paths.append(p)
-    doc.close()
-    return paths
-
 CANCEL_MSG = "Lettura annullata."
 def _check_cancel(cancel):
     if cancel is not None and cancel.is_set():
@@ -1000,20 +879,12 @@ def ingest_file(name, data, cancel=None):
     e = _ingest_put(fid, {"kind": "doc", "name": name, "text": text, "tokens": count_tokens(text)})
     return {"id": fid, "kind": "doc", "name": name, "tokens": e["tokens"], "chars": len(text)}
 
-def _chunk_by_chars(text, n):
-    return [text[i:i + n] for i in range(0, len(text), n)]
-
 MR_MAX_CHUNKS = 50      # oltre questi pezzi non chiamiamo il modello centinaia di volte
 # Pezzi grandi = meno passaggi = più veloce (il modello è uno solo, su una GPU: i pezzi si
 # elaborano in serie, non in parallelo). ~7000 token/pezzo sta comodo sotto il tetto GPU.
 MR_CHUNK_CHARS = 28000  # ~7000 token a pezzo
 MR_CHUNK_TOK = 7000
 SUMMARY_CACHE = {}      # (doc_id, budget) -> riassunto, per non ri-comprimere lo stesso doc
-
-def _truncate_head_tail(text, approx_tok):
-    half = max(1000, approx_tok * 2)  # ~4 char/token, metà testa metà coda
-    if len(text) <= half * 2: return text
-    return text[:half] + "\n\n[...porzione centrale omessa...]\n\n" + text[-half:]
 
 def map_reduce_summarize(text, budget_tok, on_status, cancel=None, depth=0):
     """Comprime un testo grande con map-reduce, con tetti per non bloccare l'app."""
@@ -1042,16 +913,18 @@ def map_reduce_summarize(text, budget_tok, on_status, cancel=None, depth=0):
         return map_reduce_summarize(combined, budget_tok, on_status, cancel, depth + 1)
     return combined
 
-def build_doc_context(doc_ids, on_status, cancel=None):
-    """Assembla il testo dei documenti allegati entro DOC_CTX (map-reduce se serve, con cache)."""
+def build_doc_context(doc_ids, on_status, cancel=None, budget=None):
+    """Assembla il testo dei documenti allegati entro `budget` token (default doc_ctx():
+    112k col solo testo, DOC_CTX con immagini). Oltre, map-reduce con cache."""
+    budget = budget or doc_ctx()
     with INGEST_LOCK:  # l'eviction può togliere una voce fra il controllo e la lettura
         docs = [(i, e["name"], e["text"]) for i in doc_ids
                 for e in [INGEST.get(i)] if e is not None and e["kind"] == "doc"]
     if not docs: return ""
     combined = "\n\n".join(f"===== DOCUMENTO: {n} =====\n{t}" for _, n, t in docs)
-    if count_tokens(combined) <= DOC_CTX:
+    if count_tokens(combined) <= budget:
         return combined
-    per = max(2000, DOC_CTX // len(docs))
+    per = max(2000, budget // len(docs))
     parts = []
     for i, n, t in docs:
         key = (i, per)
@@ -1171,163 +1044,10 @@ def fit_context(messages, chat_id="default", on_status=None, budget=None):
     fed += aged + msgs[end:]
     return _merge_roles(_trim_budget(fed, budget))
 
-def list_local_models():
-    """Elenca i modelli a DIFFUSIONE già presenti sul Mac (gli unici che Gephid può usare):
-    cache HuggingFace + LM Studio. Filtra fuori Qwen/Gemma/Whisper ecc. (incompatibili)."""
-    out, seen = [], set()
-    def is_diff(s): return "diffusion" in s.lower()
-    hub = os.path.expanduser("~/.cache/huggingface/hub")
-    if os.path.isdir(hub):
-        for d in sorted(os.listdir(hub)):
-            if not d.startswith("models--"): continue
-            snap = os.path.join(hub, d, "snapshots")
-            if not (os.path.isdir(snap) and os.listdir(snap)): continue  # scaricato davvero
-            hid = d[len("models--"):].replace("--", "/")
-            if is_diff(hid) and hid not in seen:
-                seen.add(hid); out.append({"id": hid, "label": hid})
-    lms = os.path.expanduser("~/.lmstudio/models")
-    if os.path.isdir(lms):
-        for pub in sorted(os.listdir(lms)):
-            pp = os.path.join(lms, pub)
-            if not os.path.isdir(pp): continue
-            for repo in sorted(os.listdir(pp)):
-                p = os.path.join(pp, repo)
-                if not is_diff(repo): continue
-                try: files = os.listdir(p)
-                except Exception: continue
-                if any(f.endswith(".safetensors") for f in files):
-                    out.append({"id": p, "label": pub + "/" + repo + "  (LM Studio)"})
-    return out
-
 # ---------- Downloader del modello ----------
 # Rete usata SOLO qui, e solo su azione esplicita dell'utente: (1) download al primo avvio,
 # (2) "Cerca aggiornamenti" nelle Impostazioni. Mai un controllo automatico all'avvio.
-_DL = {"got": 0, "total": 0, "active": False, "cancel": False}
-_DL_LOCK = threading.Lock()  # rende atomico il check-and-set del download
 _NEEDS_DL = None  # memoizzato: True se il modello non è ancora su disco
-
-import contextlib
-@contextlib.contextmanager
-def _online():
-    """Sospende la modalità offline per il tempo strettamente necessario, poi la ripristina
-    SEMPRE (anche su eccezione). huggingface_hub legge sia l'env sia la costante già importata."""
-    os.environ["HF_HUB_OFFLINE"] = "0"; os.environ["TRANSFORMERS_OFFLINE"] = "0"
-    try:
-        from huggingface_hub import constants as _hc; _hc.HF_HUB_OFFLINE = False
-    except Exception: pass
-    try:
-        yield
-    finally:
-        os.environ["HF_HUB_OFFLINE"] = "1"; os.environ["TRANSFORMERS_OFFLINE"] = "1"
-        try:
-            from huggingface_hub import constants as _hc2; _hc2.HF_HUB_OFFLINE = True
-        except Exception: pass
-
-def _hf_cache_dir(repo):
-    try:
-        from huggingface_hub.constants import HF_HUB_CACHE as _C
-    except Exception:
-        _C = os.path.expanduser("~/.cache/huggingface/hub")
-    return os.path.join(_C, "models--" + repo.replace("/", "--"))
-
-def local_revision(repo):
-    """sha della revisione in cache (refs/main), o None se il modello non viene dall'hub
-    (cartella locale: lì non esiste il concetto di aggiornamento)."""
-    if os.path.isdir(os.path.expanduser(repo)):
-        return None
-    try:
-        with open(os.path.join(_hf_cache_dir(repo), "refs", "main")) as f:
-            return f.read().strip() or None
-    except Exception:
-        return None
-
-def _sibling_oid(s):
-    """oid del file = nome del blob nella cache HF (sha256 per LFS, git blob sha altrimenti)."""
-    lfs = getattr(s, "lfs", None)
-    if isinstance(lfs, dict): oid = lfs.get("sha256")
-    else: oid = getattr(lfs, "sha256", None)
-    return oid or getattr(s, "blob_id", None)
-
-def _missing_files(repo, siblings):
-    """File del repo NON già presenti nel blob-store della cache. La cache HF indirizza per hash:
-    se il blob c'è (anche da un'altra revisione), quel file non va riscaricato. È il motivo per cui
-    un aggiornamento del solo chat_template costa KB e non l'intero modello."""
-    blobs = os.path.join(_hf_cache_dir(repo), "blobs")
-    out = []
-    for s in (siblings or []):
-        oid = _sibling_oid(s)
-        if not oid or not os.path.exists(os.path.join(blobs, oid)):
-            out.append({"path": getattr(s, "rfilename", "?"), "size": getattr(s, "size", 0) or 0})
-    return out
-
-def model_update_info(repo):
-    """Confronta la revisione locale con quella su HuggingFace e dice cosa cambierebbe DAVVERO.
-    Chiamata solo da POST /api/model/check, cioè solo se l'utente preme il pulsante."""
-    if os.path.isdir(os.path.expanduser(repo)):
-        return {"supported": False, "reason": "Il modello è una cartella locale: non ha aggiornamenti."}
-    from huggingface_hub import HfApi
-    with _online():
-        info = HfApi().model_info(repo, files_metadata=True)
-    files = _missing_files(repo, info.siblings)
-    cur = local_revision(repo)
-    return {"supported": True, "current": cur, "latest": info.sha,
-            "up_to_date": bool(cur) and cur == info.sha and not files,
-            "files": files[:20], "n_files": len(files),
-            "bytes": sum(f["size"] for f in files)}
-
-def model_cached(repo):
-    """True se il modello è già su disco (cartella locale o cache HF completa)."""
-    try:
-        if os.path.isdir(os.path.expanduser(repo)):
-            return any(f.endswith(".safetensors") for f in os.listdir(os.path.expanduser(repo)))
-        from huggingface_hub import snapshot_download
-        snapshot_download(repo, local_files_only=True)
-        return True
-    except Exception:
-        return False
-
-def download_model_stream(emit):
-    """Scarica MODEL da HuggingFace con progresso (GB/%/velocità). Pausa via _DL['cancel'].
-    Serve sia il primo download sia gli aggiornamenti: snapshot_download prende solo i file
-    mancanti, e il totale è calcolato sul DELTA (non sui 28GB del repo), così la percentuale è
-    veritiera anche quando si aggiorna un solo file o si riprende un download interrotto."""
-    import threading, time as _t
-    from huggingface_hub import snapshot_download, HfApi
-    from huggingface_hub.utils import tqdm as _hf_tqdm
-    with _online():
-        try:
-            info = HfApi().model_info(MODEL, files_metadata=True)
-            total = sum(f["size"] for f in _missing_files(MODEL, info.siblings))
-        except Exception:
-            total = 0
-    _DL.update(got=0, total=total, active=True, cancel=False)
-    class _P(_hf_tqdm):
-        def update(self, n=1):
-            # somma solo le barre in byte (download file), non quella conta-file
-            if getattr(self, "unit", "") in ("B", "iB") or (getattr(self, "total", 0) or 0) > 100000:
-                _DL["got"] += n
-            if _DL["cancel"]: raise KeyboardInterrupt("paused")
-            return super().update(n)
-    stop = threading.Event()
-    def pump():
-        last = (_DL["got"], _t.time())
-        while not stop.is_set():
-            _t.sleep(0.5)
-            now = _t.time(); g = _DL["got"]; tot = _DL["total"] or 1
-            speed = (g - last[0]) / max(1e-6, now - last[1]); last = (g, now)
-            emit({"gotGB": round(g / 1e9, 1), "totalGB": round(tot / 1e9, 1),
-                  "pct": min(100, int(g / tot * 100)), "speed": round(speed / 1e6, 1)})
-    th = threading.Thread(target=pump, daemon=True); th.start()
-    try:
-        with _online():   # ripristina l'offline anche se snapshot_download esplode
-            snapshot_download(MODEL, tqdm_class=_P)
-        emit({"downloaded": True})
-    except KeyboardInterrupt:
-        emit({"paused": True, "gotGB": round(_DL["got"] / 1e9, 1)})
-    except Exception as e:
-        emit({"error": str(e)[:200]})
-    finally:
-        stop.set(); _DL["active"] = False
 
 def config_payload():
     return {"model": CFG["model"], "loaded_model": MODEL,
@@ -1498,11 +1218,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 raw_msgs = req.get("messages", [])
                 def work(job):  # gira sul thread-worker del modello
                     status = lambda s: job.q.put(("status", s))
-                    doc_ctx = build_doc_context(doc_ids, status, job.cancel) if doc_ids else ""
-                    sysm = system_message(doc_ctx)
+                    cap_seq = seq_cap(bool(img_paths))
+                    doc_text = build_doc_context(doc_ids, status, job.cancel, doc_ctx(bool(img_paths))) if doc_ids else ""
+                    sysm = system_message(doc_text)
                     systok = _ntok([sysm]) if sysm else 0
                     # la storia ha il budget che resta dopo istruzioni+documenti (e un margine per la risposta)
-                    hist_budget = max(2048, min(CTX_BUDGET, SAFE_SEQ - systok - 4096))
+                    hist_budget = max(2048, min(CTX_BUDGET, cap_seq - systok - 4096))
                     msgs = fit_context(raw_msgs, chat_id, on_status=status, budget=hist_budget)
                     if sysm: msgs = [sysm] + msgs
                     # Guard memoria GPU: attenzione ~seq^2, quindi prompt+output deve stare in SAFE_SEQ.
@@ -1512,12 +1233,12 @@ class H(http.server.BaseHTTPRequestHandler):
                     # veniva saltato e una chat lunga con una foto rischiava l'OOM a ogni turno.
                     img_tok = IMG_TOKENS * len(img_paths)
                     ptok = _ntok(msgs) + img_tok
-                    cap = SAFE_SEQ - 256
+                    cap = cap_seq - 256
                     if ptok > cap:
                         job.q.put(("status", "contesto troppo grande per la GPU: uso le porzioni principali..."))
                         msgs = _fit_prompt(msgs, cap - img_tok)
                         ptok = _ntok(msgs) + img_tok
-                    eff_mtok = max(TOK_MIN, min(mtok, SAFE_SEQ - ptok))  # prompt+output entro il buffer
+                    eff_mtok = max(TOK_MIN, min(mtok, cap_seq - ptok))  # prompt+output entro il buffer
                     def on_delta(d):
                         if job.cancel.is_set(): return False
                         job.q.put(("delta", d)); return True
@@ -1566,7 +1287,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 # guard GPU: la compattazione serve PROPRIO sulle chat lunghe, che sono quelle che
                 # sforano il buffer (~seq^2). Se il prompt eccede, appiattisci in trascrizione e
                 # tieni testa+coda entro il tetto invece di fallire con l'OOM.
-                cap = max(4096, SAFE_SEQ - 2500)
+                cap = max(4096, seq_cap() - 2500)
                 if _ntok(cmsgs) > cap:
                     job.q.put(("status", "conversazione molto lunga: uso le porzioni principali…"))
                     tr = "\n".join((("Utente: " if m["role"] == "user" else "Assistente: ") + m["content"]) for m in base_msgs)
@@ -1665,6 +1386,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 job.q.put(("status", "Libero la memoria del modello attuale…"))
                 MODEL_OK = False
                 MODELO = PROC = TOK = None
+                global APC
+                APC = None  # la cache del prefisso appartiene al modello vecchio
                 SESSIONS.clear(); SUMMARY_CACHE.clear()  # contesto/cache non validi col nuovo modello
                 import gc; gc.collect()
                 try:
@@ -1682,11 +1405,13 @@ class H(http.server.BaseHTTPRequestHandler):
                         raise RuntimeError(f"Né il nuovo né il precedente modello si caricano: {e2}"[:300])
                     MODELO, PROC = m, p
                     TOK = p.tokenizer if hasattr(p, "tokenizer") else p
+                    APC = _make_apc()
                     MODEL_OK, MODEL_ERR = True, ""
                     raise RuntimeError(f"Non riesco a caricare {new_model} ({str(e)[:160]}). Ripristinato {prev}.")
                 MODELO, PROC = m, p
                 TOK = p.tokenizer if hasattr(p, "tokenizer") else p
                 MODEL, MODEL_OK, MODEL_ERR = new_model, True, ""
+                APC = _make_apc()
                 CFG["model"] = new_model; save_config(CFG)
                 job.q.put(("done", 0, 0))
             stream_job(Job(rwork), emitR)
@@ -1722,7 +1447,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 if already:
                     emitD({"error": "download già in corso"})
                 else:
-                    download_model_stream(emitD)
+                    download_model_stream(emitD, MODEL)
             except Exception as e:
                 emitD({"error": str(e)[:200]})
             finally:
