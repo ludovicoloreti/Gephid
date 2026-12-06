@@ -278,7 +278,7 @@ class UserFiles:
         head = f"{nice_path(base)}: {len(names)} elementi" + (" (mostrati i primi 300)" if len(names) > 300 else "")
         return head + "\n" + ("\n".join(out) or "(cartella vuota)")
 
-    def read_file(self, path):
+    def read_file(self, path, max_chars=None):
         p = self._check(path)
         if not os.path.isfile(p):
             raise ValueError("File inesistente: " + nice_path(p))
@@ -286,8 +286,13 @@ class UserFiles:
             raise ValueError("File troppo grande.")
         with open(p, "rb") as f:
             text = self.extract(os.path.basename(p), f.read())
-        if len(text) > MAX_READ:
-            return text[:MAX_READ] + f"\n\n[... troncato: mostrati {MAX_READ} caratteri su {len(text)}]"
+        lim = max_chars or MAX_READ
+        if len(text) > lim:
+            # Avviso esplicito: con il solo "[troncato]" il modello inventava i dati che stavano
+            # nella parte non mostrata (verificato il 6/12/2026: un codice a metà file -> "7391").
+            return (text[:lim] + f"\n\n[ATTENZIONE: file TRONCATO. Mostrati i primi {lim} caratteri su {len(text)}: "
+                    "il resto NON è qui sopra. Per trovare un'informazione nel resto del file usa cerca_nei_file "
+                    "sulla sua cartella; non inventare quello che non vedi.]")
         return text
 
     def grep(self, query, folder):

@@ -110,3 +110,19 @@ def test_run_generation_non_perde_le_opzioni(monkeypatch):
     D._run_generation("prompt", {"max_tokens": 77, "max_denoising_steps": 9, "prefill_step_size": 2048}, lambda c: True)
     assert visti.get("max_tokens") == 77 and visti.get("max_denoising_steps") == 9
     assert visti.get("prefill_step_size") == 2048
+
+
+def test_attesa_permesso_macos_non_blocca_il_worker(monkeypatch):
+    """Dentro la .app open() resta bloccata finché l'utente non risponde al permesso di macOS:
+    si aspetta con un avviso e, senza risposta, si restituisce un errore chiaro."""
+    import threading, time
+    monkeypatch.setattr(D, "OS_PERMISSION_WAIT", 1)
+    job = D.Job(lambda j: None)
+    r = D._with_os_permission(job, lambda: time.sleep(5) or "letto", "~/Documents")
+    assert r.startswith("Errore: macOS non ha dato")
+    stati = []
+    while not job.q.empty(): stati.append(job.q.get())
+    assert any("macOS chiede il permesso" in (e[1] or "") for e in stati if e[0] == "status")
+    def negato(): raise PermissionError("no")
+    assert "Privacy e sicurezza" in D._with_os_permission(D.Job(lambda j: None), negato, "~/Desktop")
+    assert D._with_os_permission(D.Job(lambda j: None), lambda: "ok", "~/x") == "ok"

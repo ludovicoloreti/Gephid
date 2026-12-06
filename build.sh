@@ -151,6 +151,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSMicrophoneUsageDescription</key><string>Gephid usa il microfono per la dettatura vocale offline.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Gephid trascrive la tua voce sul dispositivo (offline) per la dettatura.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>L'agente di Gephid legge i file che gli chiedi, solo in sola lettura e solo sul tuo Mac.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>L'agente di Gephid legge i file che gli chiedi, solo in sola lettura e solo sul tuo Mac.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>L'agente di Gephid legge i file che gli chiedi, solo in sola lettura e solo sul tuo Mac.</string>
 </dict></plist>
 PLIST
 /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $MIN_MACOS" "$APP/Contents/Info.plist"
