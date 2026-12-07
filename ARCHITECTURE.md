@@ -91,7 +91,8 @@ Gephid/
   (`/api/agent/confirm`, 300s without an answer = deny). Code runs under `sandbox-exec`: no outbound
   connections at all, not even to localhost (otherwise it could drive Gephid's own API), no DNS,
   LaunchServices or Apple Events, no exec of anything but the interpreter (no `rm`, shell, `osascript`),
-  no signals to other processes, writes only in its temp folder, secrets unreadable, 30s timeout. A
+  no signals to other processes, no fork (threads are fine), home unreadable except granted folders,
+  writes only in its temp folder, 30s timeout, killed above 4 GiB of memory (`phys_footprint`). A
   server it starts stays reachable from outside, but a process group listening beyond 127.0.0.1 is
   killed (`lsof` check); leftovers are cleaned up when the backend starts and when Gephid quits.
 - **WKWebView**: it cannot download via blob → server-side save (`/api/save`, `~/Downloads` or the
